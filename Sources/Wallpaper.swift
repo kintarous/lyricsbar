@@ -2277,10 +2277,14 @@ final class TextScene: WallpaperScene {
 
 // MARK: Cuaca hari ini
 
-/// Pemandangan hitam putih yang mengikuti cuaca dan waktu di lokasi MacBook: gunung berapi kembar berasap,
-/// bukit berlapis berkabut, sawah berundak, dan pohon kelapa. Matahari bergerak dari terbit ke terbenam sesuai
-/// jam aslinya (terbit dari balik lereng gunung, terbenam di atas sawah), bulan mengikuti fase dan posisinya, dan
-/// cahaya langit berubah halus dari malam, fajar, siang, sampai senja. Suhu dan nama kota tampil di kanan.
+/// Pemandangan hitam putih yang mengikuti cuaca dan waktu di lokasi MacBook: siluet kota (rumah, pohon kelapa,
+/// hotel, masjid, Tugu, tiang listrik) di kiri, Merapi berasap dan Merbabu di kanan. Matahari bergerak dari terbit
+/// ke terbenam sesuai jam aslinya (terbit dari balik kota, terbenam di balik gunung), bulan mengikuti fase dan
+/// posisinya, dan langit berubah dari malam, fajar, siang, sampai senja. Malam hari lampu kota menyala dan lava
+/// berpijar di puncak Merapi. Suhu dan nama kota tampil di kanan.
+///
+/// Setiap lapisan bernada datar dengan tepi tegas (tanpa kabut berbintik), supaya di layar OLED tidak terlihat
+/// seperti noda, dan sebagian besar tetap gelap supaya hemat baterai.
 ///
 /// Bisa dimainkan dengan menggeser jari: awan ikut terdorong, payung muncul menahan hujan, salju menyingkir,
 /// kabut tersapu, matahari/bulan bisa digeser (lalu kembali ke tempatnya), dan saat badai kilat menyambar di bawah jari.
@@ -2348,8 +2352,8 @@ final class WeatherScene: WallpaperScene {
     private var flashLandscape: (image: CGImage?, key: Int) = (nil, -1)
     private var starLayer: CGImage?
 
-    private var volcanoX: CGFloat { w * 0.22 }
-    private let palms: [(x: CGFloat, height: CGFloat, lean: CGFloat)] = [(16, 22, 4), (42, 17, -3), (68, 13, 2)]
+    /// Puncak Merapi (asap, pijar lava, dan arah sambaran kilat).
+    private var volcanoX: CGFloat { w * 0.54 }
 
     private var weather: Weather? { override ?? WeatherService.shared.current }
     private var condition: WeatherCondition { weather?.condition ?? .clear }
@@ -2368,9 +2372,9 @@ final class WeatherScene: WallpaperScene {
 
     // MARK: Langit
 
-    /// Titik di lintasan matahari/bulan: terbit di kiri, melengkung naik, terbenam di kanan (sebelum info cuaca).
+    /// Titik di lintasan matahari/bulan: terbit dari balik kota di kiri, cepat naik, terbenam di balik gunung di kanan.
     private func pathPoint(_ p: CGFloat) -> CGPoint {
-        CGPoint(x: 150 + p * (w - 330), y: 7 + sin(p * .pi) * 19)
+        CGPoint(x: 10 + p * (w - 225), y: 1 + 24 * sqrt(max(0, sin(p * .pi))))
     }
 
     private func updateSky() {
@@ -2399,35 +2403,142 @@ final class WeatherScene: WallpaperScene {
         return 1 - abs(moonPhase - 0.5) * 2
     }
 
-    /// Kecerahan (abu-abu 0–1): langit atas, ufuk, pegunungan belakang, gunung, bukit tengah, bukit depan.
+    /// Kecerahan (abu-abu 0–1): langit atas, ufuk, pegunungan jauh, Merbabu, Merapi, bukit depan. Makin dekat makin
+    /// gelap (kota paling depan selalu hitam), dan semuanya tetap redup supaya hemat baterai.
     private func palette() -> [CGFloat] {
-        let night: [CGFloat] = [0, 0.05 + 0.1 * moonlight, 0.05, 0.03, 0.02, 0.01]
-        let low: [CGFloat] = murky ? [0.1, 0.34, 0.22, 0.17, 0.11, 0.06] : [0.1, 0.62, 0.3, 0.16, 0.1, 0.05]
-        let day: [CGFloat] = murky ? [0.18, 0.34, 0.29, 0.26, 0.18, 0.1] : [0.2, 0.5, 0.4, 0.34, 0.22, 0.11]
-        func mix(_ a: [CGFloat], _ b: [CGFloat], _ t: CGFloat) -> [CGFloat] { zip(a, b).map { $0 + ($1 - $0) * t } }
-        return light < 0.5 ? mix(night, low, light / 0.5) : mix(low, day, (light - 0.5) / 0.5)
+        let d = murky ? light * 0.6 : light, moon = 0.04 * moonlight
+        return [0.02 + 0.1 * d, 0.04 + (murky ? 0.14 : 0.2) * d + moon, 0.05 + 0.17 * d + moon * 0.8,
+                0.04 + 0.125 * d + moon * 0.5, 0.025 + 0.07 * d, 0.012 + 0.03 * d]
     }
 
     // MARK: Pemandangan
 
+    /// Angka acak tetap per (indeks, salt), untuk bentuk kota dan punggung gunung yang selalu sama.
+    private static func fixed(_ i: Int, _ salt: Int) -> CGFloat { hash(i &* 7919 &+ salt &* 104_729) }
+
     private static func noise(_ x: CGFloat, _ seed: Int) -> CGFloat {
         let i = Int(floor(x)), f = x - floor(x), u = f * f * (3 - 2 * f)
-        return hash(i * 131 + seed) * (1 - u) + hash((i + 1) * 131 + seed) * u
+        return fixed(i, seed) * (1 - u) + fixed(i + 1, seed) * u
     }
 
-    private static func ridge(_ x: CGFloat, _ seed: Int, _ scale: CGFloat) -> CGFloat {
-        noise(x / scale, seed) * 0.6 + noise(x / scale * 2.3, seed + 7) * 0.28 + noise(x / scale * 5.1, seed + 13) * 0.12
+    /// Derau bertingkat (−0,5…0,5) untuk punggung gunung yang bergerigi alami.
+    private static func ridge(_ x: CGFloat, _ seed: Int) -> CGFloat {
+        var v: CGFloat = 0, amp: CGFloat = 0.5, freq: CGFloat = 1
+        for o in 0..<5 {
+            v += amp * (noise(x * freq, seed + o * 17) - 0.5)
+            amp *= 0.5
+            freq *= 2.1
+        }
+        return v
     }
 
-    /// Profil gunung berapi: lereng cekung yang makin curam ke puncak, kawah di atas, dan alur di lereng.
-    private static func volcano(_ x: CGFloat, center: CGFloat, height: CGFloat, base: CGFloat, width: CGFloat) -> CGFloat {
+    /// Profil gunung berapi: lereng cekung yang makin curam ke puncak, punggung bergerigi, dan kawah terpancung.
+    private static func volcano(_ x: CGFloat, center: CGFloat, height: CGFloat, width: CGFloat, rough: CGFloat, seed: Int,
+                                crater: CGFloat = 0) -> CGFloat {
         let d = abs(x - center) / width
-        guard d < 1 else { return base }
-        var y = base + height * pow(1 - d, 2.4)
-        if d < 0.035 { y -= 1.6 * (1 - d / 0.035) }
-        y += (ridge(x, 91, 9) - 0.5) * 1.2 * (1 - d)
-        return y
+        guard d < 1 else { return 0 }
+        var v = height * pow(1 - d, 1.7) + rough * height * ridge(x / 9, seed) * (0.4 + 0.6 * (1 - d))
+        if crater > 0, d < 0.05 { v = min(v, height - crater + 0.75 * ridge(x / 1.5, seed + 9)) }
+        return max(0, v)
     }
+
+    /// Siluet kota (sekali untuk semua): rumah beratap pelana/limas, pohon kelapa dan pohon rimbun, hotel bertingkat,
+    /// masjid, Tugu, serta tiang listrik dengan kabel melengkung. Juga posisi jendela dan lampu jalan yang menyala saat
+    /// gelap. Dirancang dalam piksel (2×) lalu diperkecil ke titik. Setiap bagian diisi sendiri-sendiri (tidak digabung,
+    /// karena menggabungkan ratusan bentuk butuh ~0,2 detik), jadi arah putaran bentuk yang bertumpuk tidak membuat lubang.
+    private static let city: (paths: [CGPath], windows: [CGRect], lamps: [CGPoint]) = {
+        var half = CGAffineTransform(scaleX: 0.5, y: 0.5)
+        var paths: [CGPath] = [], windows: [CGRect] = [], lamps: [CGPoint] = []
+        func add(_ p: CGPath) { paths.append(p.copy(using: &half) ?? p) }
+        let width: CGFloat = 820
+        var x: CGFloat = -4, i = 0
+        while x < width {
+            let r = { (k: Int) in fixed(i * 11 + k, 77) }, density = max(0, 1 - pow(x / width, 2.2))
+            let kind = r(0), p = CGMutablePath()
+            if kind < 0.12 * density + 0.02, x > 80 { // hotel / gedung bertingkat
+                let w = 18 + r(1) * 16, h = 22 + r(2) * 18 * density
+                p.addRect(CGRect(x: x, y: 4, width: w, height: h))
+                if r(3) < 0.5 { p.addRect(CGRect(x: x + w * 0.3, y: 4 + h, width: w * 0.4, height: 3)) }
+                if r(4) < 0.4 { p.addRect(CGRect(x: x + w * 0.7, y: 4 + h, width: 1, height: 6)) }
+                for wy in stride(from: CGFloat(9), to: 2 + h, by: 3) {
+                    for wx in stride(from: x + 2, to: x + w - 2, by: 3) { windows.append(CGRect(x: wx, y: wy, width: 1.5, height: 1.5)) }
+                }
+                x += w + 1
+            } else if kind < 0.42, r(5) < 0.45 { // kelapa: batang melengkung dan pelepah menjuntai
+                let height = 16 + r(6) * 14, lean = (r(7) - 0.5) * 6
+                p.move(to: CGPoint(x: x, y: 4))
+                p.addQuadCurve(to: CGPoint(x: x + lean, y: 4 + height), control: CGPoint(x: x + lean * 0.2, y: 4 + height * 0.6))
+                p.addLine(to: CGPoint(x: x + lean + 1.2, y: 4 + height))
+                p.addQuadCurve(to: CGPoint(x: x + 1.2, y: 4), control: CGPoint(x: x + lean * 0.2 + 1.2, y: 4 + height * 0.6))
+                p.closeSubpath()
+                let top = CGPoint(x: x + lean + 0.6, y: 4 + height)
+                for k in 0..<9 {
+                    let a = CGFloat.pi * (-0.08 + 1.16 * CGFloat(k) / 8), len = 8 + r(8 + k) * 4, up = sin(a)
+                    let tip = CGPoint(x: top.x + len * cos(a), y: top.y + len * up * 0.35 - 4 - 3 * (1 - up))
+                    let frond = CGMutablePath()
+                    frond.move(to: top)
+                    frond.addQuadCurve(to: tip, control: CGPoint(x: top.x + len * 0.55 * cos(a), y: top.y + 2.5 + 2 * up))
+                    add(frond.copy(strokingWithWidth: 1.6, lineCap: .round, lineJoin: .round, miterLimit: 1))
+                }
+                x += 6 + r(9) * 8
+            } else if kind < 0.42 { // pohon rimbun
+                let w = 10 + r(10) * 14, h = 8 + r(11) * 10
+                p.addRect(CGRect(x: x + w / 2 - 1, y: 4, width: 2, height: h * 0.5))
+                for k in 0..<5 {
+                    let cx = x + r(12 + k) * w, cy = 4 + h * 0.5 + r(18 + k) * h * 0.5, rr = 3 + r(24 + k) * 4
+                    p.addEllipse(in: CGRect(x: cx - rr, y: cy - rr, width: 2 * rr, height: 2 * rr))
+                }
+                x += w * 0.8
+            } else { // rumah beratap pelana atau limas
+                let w = 10 + r(13) * 14, h = 4 + r(14) * 5 + 4 * density, roof = 3 + r(15) * 4, hip = r(16) >= 0.5
+                p.addRect(CGRect(x: x, y: 4, width: w, height: h))
+                p.move(to: CGPoint(x: x - 1.5, y: 4 + h))
+                p.addLine(to: CGPoint(x: x + w * (hip ? 0.25 : 0.5), y: 4 + h + roof))
+                if hip { p.addLine(to: CGPoint(x: x + w * 0.75, y: 4 + h + roof)) }
+                p.addLine(to: CGPoint(x: x + w + 1.5, y: 4 + h))
+                p.closeSubpath()
+                if r(17) < 0.35 { windows.append(CGRect(x: x + w / 2 - 1, y: 6, width: 2, height: 2)) }
+                x += w + r(19) * 2
+            }
+            add(p)
+            i += 1
+        }
+        // Masjid berkubah dengan menara, dan Tugu (alas bertingkat, tiang meruncing, bulatan, ujung runcing).
+        let mosque = CGMutablePath(), mx: CGFloat = 260
+        mosque.addRect(CGRect(x: mx, y: 4, width: 30, height: 12))
+        mosque.addEllipse(in: CGRect(x: mx + 6, y: 10, width: 18, height: 15))
+        mosque.addRect(CGRect(x: mx + 14.3, y: 24, width: 1.4, height: 4))
+        mosque.addRect(CGRect(x: mx + 34, y: 4, width: 3, height: 30))
+        mosque.addEllipse(in: CGRect(x: mx + 33, y: 32, width: 5, height: 4))
+        add(mosque)
+        let tugu = CGMutablePath(), tx: CGFloat = 470
+        tugu.addRect(CGRect(x: tx - 7, y: 4, width: 14, height: 4))
+        tugu.addRect(CGRect(x: tx - 5, y: 8, width: 10, height: 4))
+        tugu.addLines(between: [CGPoint(x: tx - 3.5, y: 12), CGPoint(x: tx - 2, y: 27), CGPoint(x: tx + 2, y: 27), CGPoint(x: tx + 3.5, y: 12)])
+        tugu.closeSubpath()
+        tugu.addEllipse(in: CGRect(x: tx - 3, y: 26, width: 6, height: 6))
+        tugu.addLines(between: [CGPoint(x: tx - 1, y: 31), CGPoint(x: tx, y: 37), CGPoint(x: tx + 1, y: 31)])
+        tugu.closeSubpath()
+        add(tugu)
+        // Tiang listrik dan dua kabel yang melengkung di antaranya.
+        let poles = Array(stride(from: CGFloat(40), to: width + 120, by: 95))
+        for px in poles {
+            let pole = CGMutablePath()
+            pole.addRect(CGRect(x: px, y: 4, width: 1.5, height: 26))
+            pole.addRect(CGRect(x: px - 4, y: 27, width: 9.5, height: 1.2))
+            add(pole)
+        }
+        for k in 0..<(poles.count - 1) {
+            for y in [CGFloat(27.5), 24] {
+                let a = CGPoint(x: poles[k] + 0.7, y: y), b = CGPoint(x: poles[k + 1] + 0.7, y: y), wire = CGMutablePath()
+                wire.move(to: a)
+                wire.addQuadCurve(to: b, control: CGPoint(x: (a.x + b.x) / 2, y: y - 7))
+                add(wire.copy(strokingWithWidth: 0.6, lineCap: .butt, lineJoin: .round, miterLimit: 1))
+            }
+        }
+        for lx in stride(from: CGFloat(20), to: width, by: 38) { lamps.append(CGPoint(x: lx, y: 9)) }
+        return (paths, windows.map { $0.applying(half) }, lamps.map { $0.applying(half) })
+    }()
 
     private func makeLayer(opaque: Bool = false, _ draw: (CGContext) -> Void) -> CGImage? {
         let alpha: CGImageAlphaInfo = opaque ? .noneSkipLast : .premultipliedLast
@@ -2438,69 +2549,48 @@ final class WeatherScene: WallpaperScene {
         return ctx.makeImage()
     }
 
-    private func drawBack(_ ctx: CGContext, _ pal: [CGFloat], flash: CGFloat) {
+    /// Pemandangan berlapis dari jauh ke dekat: pegunungan jauh, Merbabu, Merapi, bukit depan, lalu siluet kota.
+    /// `flash` mencerahkan semuanya sesaat saat kilat; `lights` menyalakan jendela dan lampu jalan (gelap).
+    private func drawLand(_ ctx: CGContext, _ pal: [CGFloat], flash: CGFloat, lights: Int? = nil) {
         let gray = { (v: CGFloat) in CGColor(gray: min(1, v), alpha: 1) }
-        ctx.fillTerrain(gray(pal[2] + flash * 0.22), width: w, step: 2) { x in 10 + Self.ridge(x, 3, 80) * 6 }
-        ctx.fillTerrain(gray(pal[3] * 1.15 + flash * 0.27), width: w, step: 2) { x in
-            Self.volcano(x, center: self.volcanoX + 170, height: 17, base: 3, width: 160)
+        ctx.fillTerrain(gray(pal[2] + flash * 0.22), width: w, step: 1.5) { x in
+            3 + 5 * (0.5 + Self.ridge(x / 70, 3)) + Self.volcano(x, center: self.w * 0.747, height: 11, width: 130, rough: 0.35, seed: 4)
         }
-        ctx.fillTerrain(gray(pal[3] + flash * 0.3), width: w, step: 2) { x in
-            Self.volcano(x, center: self.volcanoX, height: 25.5, base: 2, width: 240)
+        ctx.fillTerrain(gray(pal[3] + flash * 0.26), width: w, step: 1) { x in
+            2.5 + max(Self.volcano(x, center: self.w * 0.672, height: 23, width: 120, rough: 0.4, seed: 11),
+                      Self.volcano(x, center: self.w * 0.625, height: 18, width: 55, rough: 0.5, seed: 12))
+        }
+        ctx.fillTerrain(gray(pal[4] + flash * 0.3), width: w, step: 1) { x in
+            2.5 + Self.volcano(x, center: self.volcanoX, height: 22, width: 100, rough: 0.25, seed: 21, crater: 1.5)
+        }
+        ctx.fillTerrain(gray(pal[5] + flash * 0.16), width: w, step: 1.5) { x in
+            3 + 3 * (0.5 + Self.ridge(x / 30, 31)) + (x > self.w * 0.35 ? 2 * (0.5 + Self.ridge(x / 12, 32)) : 0)
+        }
+        ctx.setFillColor(gray(flash * 0.08))
+        for part in Self.city.paths {
+            ctx.addPath(part)
+            ctx.fillPath()
+        }
+        guard let lights else { return }
+        // Jendela menyala sebagian dan bergantian pelan (`lights` berganti setiap ~25 detik), lampu jalan dengan pendar kecil.
+        for (i, window) in Self.city.windows.enumerated() where Self.fixed(i, lights % 5 + 120) < 0.35 {
+            ctx.fill(CGColor(gray: 1, alpha: 0.35 + 0.4 * Self.fixed(i, 130)), window)
+        }
+        for (i, lamp) in Self.city.lamps.enumerated() {
+            ctx.glow(CGColor(gray: 1, alpha: 0.3), lamp, 1.5 + Self.fixed(i, 140) * 0.5)
+            ctx.fill(CGColor(gray: 1, alpha: 0.85), CGRect(x: lamp.x - 0.4, y: lamp.y - 0.4, width: 0.8, height: 0.8))
         }
     }
 
-    private func drawFront(_ ctx: CGContext, _ pal: [CGFloat], flash: CGFloat) {
-        let gray = { (v: CGFloat) in CGColor(gray: min(1, v), alpha: 1) }
-        let fog: CGFloat = condition == .fog ? 0.5 : (light > 0.3 && light < 0.75 && morning ? 0.3 : 0.12)
-        let haze = { (y: CGFloat, height: CGFloat, alpha: CGFloat) in
-            ctx.verticalGradient([CGColor(gray: 1, alpha: 0), CGColor(gray: 1, alpha: alpha * (0.3 + 0.7 * min(1, self.light * 2)))],
-                                 CGRect(x: 0, y: y, width: self.w, height: height))
-        }
-        haze(4, 7, fog)
-        ctx.fillTerrain(gray(pal[4] + flash * 0.16), width: w, step: 2) { x in 5.5 + Self.ridge(x, 11, 36) * 5 }
-        haze(2.5, 4, fog * 0.6)
-        ctx.fillTerrain(gray(pal[5] + flash * 0.08), width: w, step: 2) { x in 3.2 + Self.ridge(x, 17, 22) * 3 }
-        // Sawah berundak: genangan tipis yang memantulkan langit.
-        for i in 0..<3 {
-            ctx.fill(gray(pal[1] * (0.55 - CGFloat(i) * 0.12)), CGRect(x: 0, y: CGFloat(i) * 1.3 + 0.3, width: w, height: 0.6))
-        }
-        // Pohon kelapa di tepi kiri.
-        ctx.setStrokeColor(CGColor(gray: 0, alpha: 1))
-        ctx.setLineCap(.round)
-        for palm in palms {
-            let tip = CGPoint(x: palm.x + palm.lean, y: palm.height)
-            ctx.setLineWidth(1.4)
-            ctx.beginPath()
-            ctx.move(to: CGPoint(x: palm.x, y: 0))
-            ctx.addQuadCurve(to: tip, control: CGPoint(x: palm.x + palm.lean * 0.2, y: palm.height * 0.6))
-            ctx.strokePath()
-            ctx.setLineWidth(0.9)
-            for f in 0..<7 {
-                let a = CGFloat(f) / 6 * .pi, len = 8 + hash(f + Int(palm.x)) * 3
-                ctx.beginPath()
-                ctx.move(to: tip)
-                ctx.addQuadCurve(to: CGPoint(x: tip.x + cos(a) * len, y: tip.y + sin(a) * len * 0.35 - 2.5),
-                                 control: CGPoint(x: tip.x + cos(a) * len * 0.5, y: tip.y + sin(a) * len * 0.5 + 0.8))
-                ctx.strokePath()
-            }
-        }
-    }
-
-    /// Asap tipis dari kawah, condong searah angin.
-    private func drawSmoke(_ ctx: CGContext) {
-        let side: CGFloat = wind >= 0 ? 1 : -1
-        let bright: CGFloat = 0.3 + 0.6 * min(1, light * 1.4)
-        for k in 0..<12 {
-            let t = CGFloat(k) / 12
-            ctx.blob(CGColor(gray: bright, alpha: (0.1 + 0.18 * min(1, light * 1.4)) * (1 - t * 0.8)),
-                     CGPoint(x: volcanoX + side * (3 + t * 120), y: 27.5 + t * 2.5 + sin(t * 6) * 0.6), 4 + t * 16, 1.6 + t * 2.4)
-        }
-    }
+    /// Lampu kota menyala mulai senja, saat langit mendung gelap, dan malam hari.
+    private var cityLit: Bool { light < 0.6 || (murky && light < 0.8) }
 
     /// Gambar ulang langit dan pemandangan kalau cahayanya sudah berubah cukup jauh (beberapa menit sekali).
     private func refreshLayers() {
+        // Saat lampu kota menyala, pemandangan digambar ulang setiap ~25 detik supaya jendela menyala bergantian.
+        let lights = cityLit ? Int(time / 25) : nil
         let key = Int(light * 20) * 10000 + Int(moonlight * 4) * 1000 + (clearSky ? 100 : 0) + (murky ? 10 : 0)
-            + (condition == .fog ? 1 : 0) + (wind >= 0 ? 2 : 0) + (condition == .thunder ? 4 : 0)
+            + (condition == .fog ? 1 : 0) + (condition == .thunder ? 4 : 0) + (lights.map { ($0 % 5 + 1) * 100_000_0 } ?? 0)
         guard key != layerKey else { return }
         layerKey = key
         let pal = palette()
@@ -2513,56 +2603,44 @@ final class WeatherScene: WallpaperScene {
                 ctx.draw(stars, in: self.bounds)
             }
         }
-        landscape = makeLayer { ctx in
-            drawBack(ctx, pal, flash: 0)
-            if condition != .thunder { drawSmoke(ctx) }
-            drawFront(ctx, pal, flash: 0)
-        }
+        landscape = makeLayer { ctx in drawLand(ctx, pal, flash: 0, lights: lights) }
         for i in clouds.indices { clouds[i].imageKey = -1 }
     }
 
     private func flashImage() -> CGImage? {
         if flashLandscape.key != layerKey {
             let pal = palette()
-            flashLandscape = (makeLayer { ctx in
-                self.drawBack(ctx, pal, flash: 1)
-                self.drawFront(ctx, pal, flash: 1)
-            }, layerKey)
+            flashLandscape = (makeLayer { ctx in self.drawLand(ctx, pal, flash: 1) }, layerKey)
         }
         return flashLandscape.image
     }
 
     private func makeStarLayer() -> CGImage? {
+        // Sedikit bintang yang tegas: ratusan titik redup di layar OLED terlihat seperti debu.
         makeLayer { ctx in
-            for k in 0..<260 {
-                let p = CGPoint(x: hash(k) * w, y: 7 + hash(k + 500) * (h - 7))
-                ctx.fillEllipse(color(0xFFFFFF, 0.25 + 0.6 * hash(k + 900)), p, 0.3 + hash(k + 77) * 0.4, 0.3 + hash(k + 77) * 0.4)
+            for k in 0..<45 {
+                let size: CGFloat = hash(k + 77) < 0.15 ? 1 : 0.65
+                ctx.fill(color(0xFFFFFF, 0.3 + 0.5 * hash(k + 900)), CGRect(x: hash(k) * w, y: 15 + hash(k + 500) * (h - 15), width: size, height: size))
             }
-            // Bima Sakti: awan titik halus yang menyilang miring.
-            ctx.setBlendMode(.screen)
-            for k in 0..<2200 {
-                let t = hash(k + 2000), spread = (hash(k + 3000) - 0.5) * (5 + 6 * sin(t * .pi))
-                ctx.fillEllipse(color(0xFFFFFF, 0.05 + 0.12 * hash(k + 4000)), CGPoint(x: w * 0.35 + t * 640, y: 31 - t * 20 + spread), 0.28, 0.28)
-            }
-            ctx.glow(color(0xFFFFFF, 0.06), CGPoint(x: w * 0.35 + 270, y: 23), 150)
         }
     }
 
     /// Awan berlapis yang lembut, digambar sekali per awan dan per perubahan cahaya.
     private func cloudImage(_ cloud: Cloud) -> CGImage? {
         let heavy = isRainy || condition == .cloudy
-        let tone: CGFloat = heavy ? 0.35 + 0.3 * light : (light < 0.5 ? 0.3 + light * 0.9 : 0.95)
-        let alpha: CGFloat = heavy ? 0.35 : (light < 0.25 ? 0.1 : 0.2)
-        let size = CGSize(width: 150 * cloud.scale, height: 14)
+        // Awan cerah sedikit lebih terang dari langit, awan hujan lebih gelap: tidak ada yang tampak seperti noda.
+        let horizon = palette()[1], tone = (heavy ? horizon * 0.75 + 0.03 : min(1, horizon + 0.07 * light)) + hash(cloud.seed) * 0.02 * light
+        let size = CGSize(width: 60 * cloud.scale, height: 24)
         guard let ctx = CGContext(data: nil, width: Int(size.width * 2), height: Int(size.height * 2), bitsPerComponent: 8, bytesPerRow: 0,
                                   space: drawingSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         ctx.scaleBy(x: 2, y: 2)
-        for j in 0..<5 {
-            let px = size.width / 2 + (hash(cloud.seed * 10 + j) - 0.5) * 70 * cloud.scale
-            let py = size.height / 2 + (hash(cloud.seed * 10 + j + 5) - 0.5) * 2.5
-            ctx.blob(CGColor(gray: tone, alpha: alpha), CGPoint(x: px, y: py),
-                     (22 + hash(cloud.seed * 10 + j + 9) * 18) * cloud.scale, 3 + hash(cloud.seed * 10 + j + 3) * 2)
+        // Gugus lingkaran di atas alas datar: tepinya tegas dan nadanya datar, bukan gumpalan kabur.
+        let k = cloud.scale * (1 + hash(cloud.seed + 3) * 0.6), c = CGPoint(x: size.width / 2, y: 8)
+        ctx.setFillColor(CGColor(gray: tone, alpha: 1))
+        for (dx, dy, r) in [(-11.0, 0.0, 5.0), (-3, 2.5, 6.5), (6, 1, 5.5), (13, -0.5, 4)] as [(CGFloat, CGFloat, CGFloat)] {
+            ctx.fillEllipse(in: CGRect(x: c.x + dx * k - r * k, y: c.y + dy * k - r * k, width: 2 * r * k, height: 2 * r * k))
         }
+        ctx.fill(CGRect(x: c.x - 11 * k, y: c.y - 5 * k, width: 24 * k, height: 5 * k))
         return ctx.makeImage()
     }
 
@@ -2728,7 +2806,7 @@ final class WeatherScene: WallpaperScene {
             nextStrike -= dt
             if nextStrike <= 0 {
                 nextStrike = rnd(4, 10)
-                strike(at: rnd(volcanoX + 60, w * 0.75))
+                strike(at: rnd(volcanoX + 20, w * 0.75))
             }
         }
         // Sesekali bintang jatuh di malam yang cerah.
@@ -2781,7 +2859,7 @@ final class WeatherScene: WallpaperScene {
                 clouds[i].imageKey = key
             }
             if let image = clouds[i].image {
-                ctx.draw(image, in: CGRect(x: clouds[i].x - CGFloat(image.width) / 4, y: clouds[i].y - 7,
+                ctx.draw(image, in: CGRect(x: clouds[i].x - CGFloat(image.width) / 4, y: clouds[i].y - 8,
                                            width: CGFloat(image.width) / 2, height: CGFloat(image.height) / 2))
             }
         }
@@ -2795,14 +2873,15 @@ final class WeatherScene: WallpaperScene {
             ctx.restoreGState()
         }
 
-        // 6. Pantulan matahari/bulan di genangan sawah.
-        if let body, clearSky {
-            let strength: CGFloat = body.isSun ? 0.15 + 0.25 * (1 - sin((sunPath ?? 0.5) * .pi)) : 0.35 * moonlight
-            for i in 0..<10 {
-                let width = 6 + hash(i + 40) * 10
-                ctx.fill(color(0xFFFFFF, strength * (1 - CGFloat(i) / 10)),
-                         CGRect(x: body.point.x - width / 2 + (hash(i + 60) - 0.5) * 6 + sin(time * 2 + CGFloat(i)) * 0.8,
-                                y: 3.6 - CGFloat(i) * 0.36, width: width, height: 0.3))
+        // 6. Asap Merapi yang mengepul dan hanyut searah angin, pijar lava di malam hari, dan lampu mobil di jalan kota.
+        drawSmoke(ctx)
+        if light < 0.3 {
+            ctx.glow(CGColor(gray: 1, alpha: 0.5 * (0.6 + 0.4 * sin(time * 1.3))), CGPoint(x: volcanoX, y: 23.5), 3)
+        }
+        if cityLit {
+            for i in 0..<5 {
+                let dir: CGFloat = i % 2 == 0 ? 1 : -1, x = wrap(hash(i + 51) * 410 + dir * time * (15 + hash(i + 50) * 15), 410)
+                ctx.fill(CGColor(gray: 1, alpha: dir > 0 ? 0.8 : 0.45), CGRect(x: x, y: 1, width: 1.5, height: 0.75))
             }
         }
 
@@ -2930,6 +3009,16 @@ final class WeatherScene: WallpaperScene {
                 }
             }
             x += step
+        }
+    }
+
+    /// Kepulan lembut dari kawah Merapi yang naik, membesar, dan memudar sambil hanyut searah angin.
+    private func drawSmoke(_ ctx: CGContext) {
+        let side: CGFloat = wind >= 0 ? 1 : -1, tone = 0.3 + 0.35 * min(1, light)
+        for i in 0..<7 {
+            let age = wrap(time * 0.12 + CGFloat(i) / 7, 1)
+            let p = CGPoint(x: volcanoX + side * age * 40 + 2 * sin(time * 0.7 + CGFloat(i)), y: 25 + age * 3.5)
+            ctx.glow(CGColor(gray: tone, alpha: 0.7 * (1 - age)), p, 2 + age * 6)
         }
     }
 

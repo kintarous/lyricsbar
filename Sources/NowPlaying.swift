@@ -26,6 +26,25 @@ final class NowPlayingSource {
         "com.brave.Browser", "org.mozilla.firefox", "com.operasoftware.Opera", "com.vivaldi.Vivaldi",
     ]
 
+    /// Aplikasi pesan, catatan suara, dan panggilan yang juga mengirim Now Playing (mis. voice note) tapi bukan pemutar musik.
+    private static let ignoredApps: Set<String> = [
+        "com.apple.VoiceMemos",
+        "net.whatsapp.WhatsApp", "com.whatsapp.WhatsApp",
+        "ru.keepcoder.Telegram", "org.telegram.desktop",
+        "com.apple.MobileSMS",
+        "com.hnc.Discord",
+        "com.tinyspeck.slackmacgap",
+        "com.facebook.archon", "com.facebook.archon.developerID",
+        "jp.naver.line.mac",
+        "com.apple.FaceTime", "us.zoom.xos", "com.microsoft.teams", "com.microsoft.teams2",
+    ]
+
+    private static func isIgnored(_ bundleID: String) -> Bool {
+        ignoredApps.contains(bundleID)
+            || bundleID.hasPrefix("net.whatsapp.")
+            || bundleID.hasPrefix("com.whatsapp.")
+    }
+
     var onChange: (() -> Void)?
 
     private let lock = NSLock()
@@ -103,7 +122,9 @@ final class NowPlayingSource {
         guard let state = lock.withLock({ state }) else { return nil }
         // Spotify dan Music dibaca lewat AppleScript, yang lebih lengkap.
         if Player.scripted.contains(where: { $0.bundleID == state.bundleID }) { return nil }
+        if Self.isIgnored(state.bundleID) { return nil }
         if Self.browsers.contains(state.bundleID), state.album.isEmpty { return nil }
+        if state.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
 
         let player = Player.other(state.bundleID)
         let playing = state.playing && state.rate > 0

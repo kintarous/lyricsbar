@@ -448,8 +448,8 @@ final class LyricsProvider {
         let lrc: Part?
     }
 
-    /// Sumber online yang dipakai, berurutan (mode uji bisa membatasinya).
-    var onlineSources = ["lrc.red", "BetterLyrics", "LyricsPlus", "Unison", "LRCLIB", "KuGou", "NetEase"]
+    /// Sumber yang dipakai, berurutan (mode uji bisa membatasinya).
+    var onlineSources = ["lrc.red", "BetterLyrics", "LyricsPlus", "Unison", "LRCLIB", "LyricsX", "KuGou", "NetEase"]
     private var memory: [String: LyricsResult] = [:]
     /// Tanpa cookie: NetEase memberi hasil pencarian acak kalau request membawa cookie dari kunjungan sebelumnya.
     private let session = URLSession(configuration: .ephemeral)
@@ -478,21 +478,28 @@ final class LyricsProvider {
         return count
     }
 
-    func lyrics(for track: Track) async -> LyricsResult {
-        // File lokal selalu diperiksa dulu, supaya file yang baru kamu tambahkan langsung dipakai.
-        if let local = localLyrics(track) { return .found(local) }
-        if let cached = memory[track.id] { return cached }
-        if let lrc = try? String(contentsOf: cacheFile(track), encoding: .utf8) {
-            let result = LyricsResult.found(Lyrics(cached: lrc, fallbackSource: "LRCLIB"))
-            memory[track.id] = result
-            return result
+    func lyrics(for track: Track, excluding: Set<String> = []) async -> LyricsResult {
+        // File lokal di folder Lyricsbar selalu diperiksa dulu, kecuali jika dikecualikan saat cari ulang.
+        let localNames: Set<String> = [L("file lokal", "local file"), "file lokal", "local file"]
+        if excluding.isDisjoint(with: localNames), let local = localLyrics(track) {
+            return .found(local)
+        }
+        if excluding.isEmpty {
+            if let cached = memory[track.id] { return cached }
+            if let lrc = try? String(contentsOf: cacheFile(track), encoding: .utf8) {
+                let result = LyricsResult.found(Lyrics(cached: lrc, fallbackSource: "LRCLIB"))
+                memory[track.id] = result
+                return result
+            }
         }
 
         // Semua sumber dicari bersamaan. Yang terbaik menang: lirik dengan timing per kata (karaoke) dulu,
         // baru lirik per baris; di tingkat yang sama, urutan daftar ini yang menentukan.
-        let sources = [("lrc.red", lrcred), ("BetterLyrics", betterLyrics), ("LyricsPlus", lyricsPlus),
-                       ("Unison", unison), ("LRCLIB", lrclib), ("KuGou", kugou), ("NetEase", netease)]
-        let searches = sources.filter { onlineSources.contains($0.0) }.map { name, source in
+        let sources: [(String, (Track) async -> Lookup)] = [
+            ("lrc.red", lrcred), ("BetterLyrics", betterLyrics), ("LyricsPlus", lyricsPlus),
+            ("Unison", unison), ("LRCLIB", lrclib), ("LyricsX", lyricsX), ("KuGou", kugou), ("NetEase", netease)
+        ]
+        let searches = sources.filter { onlineSources.contains($0.0) && !excluding.contains($0.0) }.map { name, source in
             (name, Task { await source(track) })
         }
         defer { searches.forEach { $0.1.cancel() } }
@@ -502,8 +509,13 @@ final class LyricsProvider {
         for (name, search) in searches {
             switch await search.value {
             case .lrc(let raw):
-                // Sumber boleh membawa tag [re:]/[link:] sendiri (kredit pengirim Unison).
-                let lrc = LRC.tag("re", in: raw) == nil ? "[re:\(name)]\n\(raw)" : raw
+                let lrc: String
+                if name == "Unison", LRC.tag("re", in: raw) != nil {
+                    lrc = raw
+                } else {
+                    let stripped = raw.replacingOccurrences(of: #"(?m)^\[re:[^\]]*\]\n?"#, with: "", options: .regularExpression)
+                    lrc = "[re:\(name)]\n\(stripped)"
+                }
                 let lyrics = Lyrics(cached: lrc, fallbackSource: name)
                 guard lyrics.lines.count >= 3 else { continue }
                 if lyrics.lines.contains(where: { !$0.words.isEmpty }) { return save(lyrics, lrc, for: track) }
@@ -517,7 +529,7 @@ final class LyricsProvider {
         // shortcut: lirik per baris disimpan walau ada sumber yang gagal; "Cari ulang lirik" mencoba lagi.
         if let lineSynced { return save(lineSynced.lyrics, lineSynced.lrc, for: track) }
         if failed { return .failed }
-        memory[track.id] = .notFound
+        if excluding.isEmpty { memory[track.id] = .notFound }
         return .notFound
     }
 
@@ -528,20 +540,38 @@ final class LyricsProvider {
         return result
     }
 
-    // MARK: File lokal
+    // MARK: File lokal & LyricsX
 
-    private func localLyrics(_ track: Track) -> Lyrics? {
-        let wanted = Set([track.title, Self.cleanTitle(track.title)].map { Self.normalize("\($0) - \(Self.primaryArtist(track))") })
-        for (folder, name) in [(Self.userFolder, L("file lokal", "local file")), (Self.lyricsXFolder, "LyricsX")] {
-            guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { continue }
-            for file in files where ["lrc", "lrcx"].contains(file.pathExtension.lowercased()) {
-                guard wanted.contains(Self.normalize(file.deletingPathExtension().lastPathComponent)),
-                      let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
-                let lines = LRC.parse(text)
-                if lines.count >= 3 { return Lyrics(lines: lines, source: name) }
+    private func findLrcFile(in folder: URL, for track: Track) -> String? {
+        let titles = [track.title, Self.cleanTitle(track.title)]
+        let artists = [track.artist, Self.primaryArtist(track)]
+        var wanted = Set<String>()
+        for t in titles {
+            for a in artists {
+                wanted.insert(Self.normalize("\(t) - \(a)"))
             }
         }
+        guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return nil }
+        for file in files where ["lrc", "lrcx"].contains(file.pathExtension.lowercased()) {
+            guard wanted.contains(Self.normalize(file.deletingPathExtension().lastPathComponent)),
+                  let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
+            return text
+        }
         return nil
+    }
+
+    private func localLyrics(_ track: Track) -> Lyrics? {
+        guard let text = findLrcFile(in: Self.userFolder, for: track) else { return nil }
+        let lines = LRC.parse(text)
+        guard lines.count >= 3 else { return nil }
+        return Lyrics(lines: lines, source: L("file lokal", "local file"))
+    }
+
+    private func lyricsX(_ track: Track) async -> Lookup {
+        guard let text = findLrcFile(in: Self.lyricsXFolder, for: track) else { return .none }
+        let lines = LRC.parse(text)
+        guard lines.count >= 3 else { return .none }
+        return .lrc(text)
     }
 
     // MARK: lrc.red (lirik dengan timing per kata untuk efek karaoke)
@@ -1900,6 +1930,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lookupFailed = false
     private var lyricsSource = ""
     private var lyricsLink: URL?
+    /// Sumber yang ditolak untuk lagu saat ini saat pengguna memilih "Cari dari sumber lain".
+    private var excludedSources: [String: Set<String>] = [:]
     /// Lirik punya timing per kata (lrc.red, Unison, file .lrc yang diperluas): mode karaoke bisa dipakai.
     private var hasWordTiming = false
     private var clock = PlaybackClock()
@@ -2206,16 +2238,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setTrack(_ newTrack: Track?, message: String) {
         self.message = message
         guard newTrack != track else { return }
+        if let oldTrack = track {
+            excludedSources.removeValue(forKey: oldTrack.id)
+        }
         track = newTrack
         lines = []
+        lyricsSource = ""
+        lyricsLink = nil
         guard let newTrack else { return }
         loadLyrics(for: newTrack)
     }
 
     private func loadLyrics(for target: Track) {
         loading = true
+        let excluded = excludedSources[target.id] ?? []
         Task {
-            let result = await provider.lyrics(for: target)
+            let result = await provider.lyrics(for: target, excluding: excluded)
             guard target == track else { return }
             loading = false
             switch result {
@@ -2227,10 +2265,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 lookupFailed = false
             case .notFound:
                 lines = []
+                lyricsSource = ""
+                lyricsLink = nil
                 lookupFailed = false
             case .failed:
                 // Server lirik sedang bermasalah: coba lagi sebentar lagi, jangan dianggap tidak ada.
                 lines = []
+                lyricsSource = ""
+                lyricsLink = nil
                 lookupFailed = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
                     if self.track == target, self.lines.isEmpty, !self.loading { self.loadLyrics(for: target) }
@@ -2246,7 +2288,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let track else { return (message, true, nil, nil) }
         let nowPlaying = "♪  \(track.title) — \(track.artist)"
         if loading { return (nowPlaying, true, nil, nil) }
-        if lines.isEmpty { return (nowPlaying + (lookupFailed ? "" : L("  ·  lirik tidak ditemukan", "  ·  lyrics not found")), true, nil, nil) }
+        if lines.isEmpty {
+            let detail: String
+            if lookupFailed {
+                detail = ""
+            } else if excludedSources[track.id]?.isEmpty == false {
+                detail = L("  ·  tidak ada sumber lirik lain", "  ·  no other lyrics sources found")
+            } else {
+                detail = L("  ·  lirik tidak ditemukan", "  ·  lyrics not found")
+            }
+            return (nowPlaying + detail, true, nil, nil)
+        }
 
         let t = clock.now + offset
         // Pencarian biner: baris terakhir yang waktunya <= t.
@@ -2351,6 +2403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             info(loading ? L("Mencari lirik…", "Searching for lyrics…")
                  : !lines.isEmpty ? L("Lirik dari \(lyricsSource) · \(lines.count) baris", "Lyrics from \(lyricsSource) · \(lines.count) lines")
                  : lookupFailed ? L("Server lirik tidak merespons, mencoba lagi…", "Lyrics server not responding, retrying…")
+                 : excludedSources[track.id]?.isEmpty == false ? L("Tidak ada sumber lirik lain", "No other lyrics sources found")
                  : L("Lirik bersinkron tidak ditemukan", "No synced lyrics found"))
             if !lines.isEmpty, lyricsLink != nil {
                 action(L("Lihat lirik dan pengirimnya…", "View lyrics and submitter…"), #selector(openLyricsLink))
@@ -2358,7 +2411,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
             menu.addItem(offsetMenuItem())
             menu.addItem(.separator())
-            action(L("Cari ulang lirik", "Search lyrics again"), #selector(reload))
+            let reloadTitle = !lines.isEmpty
+                ? L("Cari dari sumber lain", "Search from another source")
+                : L("Cari ulang lirik", "Search lyrics again")
+            action(reloadTitle, #selector(reload))
             action(L("Buka folder lirik sendiri…", "Open your lyrics folder…"), #selector(openLyricsFolder))
         } else {
             info(message)
@@ -2713,7 +2769,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func reload() {
         guard let track else { return }
         provider.forget(track)
+        if lines.isEmpty, excludedSources[track.id]?.isEmpty == false {
+            // Semua alternatif sudah dicoba; reset agar bisa mulai dari awal lagi.
+            excludedSources[track.id] = nil
+        } else if !lyricsSource.isEmpty {
+            excludedSources[track.id, default: []].insert(lyricsSource)
+        }
         lines = []
+        lyricsSource = ""
+        lyricsLink = nil
         loadLyrics(for: track)
     }
 
@@ -2741,7 +2805,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
         let count = provider.clearAllCache()
+        excludedSources.removeAll()
         lines = []
+        lyricsSource = ""
+        lyricsLink = nil
         if let track { loadLyrics(for: track) }
 
         let done = NSAlert()
